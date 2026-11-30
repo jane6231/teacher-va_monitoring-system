@@ -154,6 +154,7 @@ const [currentCalendarYear, setCurrentCalendarYear] = useState<number | null>(nu
 
 useEffect(() => {
   const now = new Date();
+  now.setHours(0, 0, 0, 0);
   setCalendarDate(now);
   setCurrentCalendarYear(now.getFullYear());
 }, []);
@@ -250,6 +251,8 @@ const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
 const [viewingInvoice, setViewingInvoice] = useState<VAInvoice | null>(null);
 const [issuingInvoice, setIssuingInvoice] = useState(false);
 const [invoicePayments, setInvoicePayments] = useState<any[]>([]);
+const [allInvoicePayments, setAllInvoicePayments] = useState<any[]>([]);
+const [allInvoicePaymentsLoading, setAllInvoicePaymentsLoading] = useState(false);
 const [invoicePaymentLinks, setInvoicePaymentLinks] = useState<Array<{ id: string; cash_transaction_id: string | null }>>([]);
 const [showPaymentForm, setShowPaymentForm] = useState(false);
 const [paymentAmount, setPaymentAmount] = useState('');
@@ -377,6 +380,19 @@ useEffect(() => {
   const [chartAccountNormalBalance, setChartAccountNormalBalance] = useState<VAChartAccount['normal_balance']>('Debit');
   const [chartAccountDescription, setChartAccountDescription] = useState('');
   const [chartAccountSaving, setChartAccountSaving] = useState(false);
+  const [bankStatements, setBankStatements] = useState<any[]>([]);
+  const [bankStatementsLoading, setBankStatementsLoading] = useState(false);
+  const [bankUploadFile, setBankUploadFile] = useState<File | null>(null);
+  const [bankName, setBankName] = useState<'maribank' | 'gcash'>('maribank');
+  const [bankStatementMonth, setBankStatementMonth] = useState('');
+  useEffect(() => {
+    // Set the default month after hydration to avoid rendering a time-dependent
+    // Date value during the server/client prerender.
+    setBankStatementMonth(new Date().toISOString().slice(0, 7));
+  }, []);
+  const [bankUploadBusy, setBankUploadBusy] = useState(false);
+  const [bankReconciliationError, setBankReconciliationError] = useState('');
+  const [bankReconciliationMessage, setBankReconciliationMessage] = useState('');
   const activeJournalAccountNames = chartAccounts.length ? chartAccounts.filter(a => a.is_active).map(a => a.account_name) : JOURNAL_ACCOUNTS;
   const [journalEntries, setJournalEntries] = useState<VAGeneralJournalEntry[]>([]);
   // A payment's Cash Book receipt is already represented by its automatic journal entry.
@@ -549,6 +565,85 @@ useEffect(() => {
 
   const router = useRouter();
   const supabase = createClient();
+
+  async function loadBankStatements(userId: string) {
+    setBankStatementsLoading(true);
+    const { data, error } = await supabase
+      .from('va_bank_statements')
+      .select('id, bank_name, statement_month, file_name, status, opening_balance, closing_balance, total_incoming, total_outgoing, created_at')
+      .eq('user_id', userId)
+      .order('statement_month', { ascending: false });
+    if (error) {
+      setBankReconciliationError(`Could not load bank statements: ${error.message}`);
+      setBankStatements([]);
+    } else {
+      setBankStatements(data || []);
+    }
+    setBankStatementsLoading(false);
+  }
+
+  async function handleBankStatementUpload(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!user?.id || !bankUploadFile || bankUploadBusy) return;
+    setBankReconciliationError('');
+    setBankReconciliationMessage('');
+    if (bankUploadFile.type !== 'application/pdf' && !bankUploadFile.name.toLowerCase().endsWith('.pdf')) {
+      setBankReconciliationError('Please select a PDF statement.');
+      return;
+    }
+    if (bankUploadFile.size > 25 * 1024 * 1024) {
+      setBankReconciliationError('The PDF must be 25 MB or smaller.');
+      return;
+    }
+    if (!bankStatementMonth) {
+      setBankReconciliationError('Select the statement month.');
+      return;
+    }
+    setBankUploadBusy(true);
+    try {
+      const bytes = await bankUploadFile.arrayBuffer();
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      const fileSha256 = Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('');
+      const { data: duplicate } = await supabase
+        .from('va_bank_statements')
+        .select('id')
+        .eq('user_id', user.id)
+        .eq('bank_name', bankName)
+        .eq('file_sha256', fileSha256)
+        .maybeSingle();
+      if (duplicate) {
+        setBankReconciliationError('This exact PDF has already been uploaded. No duplicate was created.');
+        return;
+      }
+      const statementId = crypto.randomUUID();
+      const storagePath = `${user.id}/${statementId}.pdf`;
+      const { error: storageError } = await supabase.storage
+        .from('va-bank-statements')
+        .upload(storagePath, bankUploadFile, { contentType: 'application/pdf', upsert: false });
+      if (storageError) throw new Error(`PDF upload failed: ${storageError.message}`);
+      const { error: insertError } = await supabase
+        .from('va_bank_statements')
+        .insert({
+          id: statementId,
+          user_id: user.id,
+          bank_name: bankName,
+          statement_month: `${bankStatementMonth}-01`,
+          file_name: bankUploadFile.name,
+          storage_path: storagePath,
+          file_size_bytes: bankUploadFile.size,
+          file_sha256: fileSha256,
+          status: 'uploaded',
+        });
+      if (insertError) throw new Error(`Statement record could not be saved: ${insertError.message}. The uploaded file may need cleanup by an administrator.`);
+      setBankUploadFile(null);
+      setBankReconciliationMessage('PDF uploaded securely. Transaction extraction has not run yet.');
+      await loadBankStatements(user.id);
+    } catch (error: any) {
+      setBankReconciliationError(error?.message || 'The statement could not be uploaded.');
+    } finally {
+      setBankUploadBusy(false);
+    }
+  }
 
   async function loadTasks(userId: string) {
     setTasksLoading(true);
@@ -940,6 +1035,21 @@ async function deleteDocument(documentId: string) {
       setTheme(savedTheme);
     }
 
+    async function loadAllInvoicePayments(userId: string) {
+  setAllInvoicePaymentsLoading(true);
+  const { data, error } = await supabase
+    .from('va_invoice_payments')
+    .select('id, invoice_id, amount, payment_date')
+    .eq('user_id', userId);
+  if (error) {
+    setAllInvoicePayments([]);
+    setInvoiceError(`Could not load receivables payment data: ${error.message}`);
+  } else {
+    setAllInvoicePayments(data || []);
+  }
+  setAllInvoicePaymentsLoading(false);
+}
+
     async function loadInvoices(userId: string) {
   setInvoicesLoading(true);
   setInvoiceError('');
@@ -977,12 +1087,14 @@ await loadClients(user.id);
 await loadTimeEntries(user.id);
 await loadProjects(user.id);
 await loadInvoices(user.id);
+await loadAllInvoicePayments(user.id);
 await loadDocuments(user.id);
 await loadBIRAdjustments(user.id);
 await loadCashTransactions(user.id);
 await loadJournalEntries(user.id);
 await loadInvoicePaymentLinks(user.id);
 await loadChartAccounts(user.id);
+await loadBankStatements(user.id);
       setLoading(false);
     }
     getUser();
@@ -1056,6 +1168,46 @@ const monthlyRevenueData = chartReferenceDate
       };
     })
   : [];
+
+const receivablesAging = (() => {
+  // calendarDate is initialized in useEffect, so the first server/client render
+  // uses a deterministic empty aging date rather than calling new Date() here.
+  const todayOrdinal = calendarDate
+    ? Date.UTC(calendarDate.getFullYear(), calendarDate.getMonth(), calendarDate.getDate())
+    : null;
+  const openInvoices = invoices
+    .filter(invoice => invoice.status !== 'draft' && invoice.status !== 'void')
+    .map(invoice => {
+      const paid = allInvoicePayments
+        .filter(payment => payment.invoice_id === invoice.id)
+        .reduce((sum, payment) => sum + (Number(payment.amount) || 0), 0);
+      const balance = Math.max(0, Number(invoice.amount || 0) - paid);
+      const dueParts = invoice.due_date ? invoice.due_date.split('-').map(Number) : null;
+      const dueOrdinal = dueParts && dueParts.length === 3
+        ? Date.UTC(dueParts[0], dueParts[1] - 1, dueParts[2])
+        : null;
+      const overdueDays = todayOrdinal !== null && dueOrdinal !== null
+        ? Math.max(0, Math.floor((todayOrdinal - dueOrdinal) / 86400000))
+        : 0;
+      const bucket = !invoice.due_date || overdueDays === 0 ? 'current'
+        : overdueDays <= 30 ? 'days1to30'
+        : overdueDays <= 60 ? 'days31to60'
+        : overdueDays <= 90 ? 'days61to90' : 'over90';
+      return { ...invoice, paid, balance, overdueDays, bucket };
+    })
+    .filter(invoice => invoice.balance > 0.005);
+  const totals = {
+    current: 0,
+    days1to30: 0,
+    days31to60: 0,
+    days61to90: 0,
+    over90: 0,
+  };
+  openInvoices.forEach(invoice => {
+    totals[invoice.bucket as keyof typeof totals] += invoice.balance;
+  });
+  return { invoices: openInvoices, totals, total: openInvoices.reduce((sum, invoice) => sum + invoice.balance, 0) };
+})();
 
 const maxMonthlyRevenue = Math.max(
   ...monthlyRevenueData.map(item => item.revenue),
@@ -1829,6 +1981,14 @@ const saveInvoicePayment = async () => {
     setInvoices(prev => prev.map(item => item.id === updatedInvoice.id ? updatedInvoice : item));
     setViewingInvoice(updatedInvoice);
   }
+  if (data?.payment_id) {
+    setAllInvoicePayments(prev => [...prev, {
+      id: data.payment_id,
+      invoice_id: viewingInvoice.id,
+      amount,
+      payment_date: paymentDate,
+    }]);
+  }
   setShowPaymentForm(false);
   setPaymentAmount('');
   setPaymentReference('');
@@ -1911,7 +2071,7 @@ useEffect(() => {
   const activeGroup =
     activeTab === 'dashboard' ? 'overview' :
     activeTab === 'work' || activeTab === 'tracker' ? 'work' :
-    ['invoices', 'accounting', 'chart-of-accounts', 'journal', 'ledger', 'trial-balance', 'financial-statements', 'reports'].includes(activeTab) ? 'finance' :
+    ['invoices', 'accounting', 'bank-reconciliation', 'chart-of-accounts', 'journal', 'ledger', 'trial-balance', 'financial-statements', 'reports'].includes(activeTab) ? 'finance' :
     activeTab === 'documents' ? 'tax' : null;
 
   if (activeGroup) {
@@ -2094,6 +2254,7 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
               { id: 'finance', label: 'ACCOUNTING & FINANCE', icon: '💼', items: [
                 { id: 'invoices', label: '💳 Invoices & Billing' },
                 { id: 'accounting', label: '📚 Cash Book' },
+                { id: 'bank-reconciliation', label: '🏦 Bank Reconciliation' },
                 { id: 'chart-of-accounts', label: '🗃️ Chart of Accounts' },
                 { id: 'journal', label: '📖 General Journal' },
                 { id: 'ledger', label: '📚 General Ledger' },
@@ -2247,6 +2408,59 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
                   </div>
                 ))}
               </div>
+            </div>
+
+            <div className={`${t.cardBg} p-6 rounded-2xl shadow-xs border ${t.cardBorder} mb-8`}>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-5">
+                <div>
+                  <h2 className="text-lg font-black text-neutral-900">📊 Accounts Receivable Aging</h2>
+                  <p className="text-sm text-neutral-500 mt-1">Outstanding issued invoices after recorded payments</p>
+                </div>
+                <div className="text-left sm:text-right">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-neutral-500">Total Outstanding</p>
+                  <p className="text-2xl font-black text-neutral-900">{formatPeso(receivablesAging.total)}</p>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-5">
+                {([
+                  ['Current', receivablesAging.totals.current, 'bg-emerald-50 text-emerald-800'],
+                  ['1–30 days', receivablesAging.totals.days1to30, 'bg-amber-50 text-amber-800'],
+                  ['31–60 days', receivablesAging.totals.days31to60, 'bg-orange-50 text-orange-800'],
+                  ['61–90 days', receivablesAging.totals.days61to90, 'bg-rose-50 text-rose-800'],
+                  ['Over 90 days', receivablesAging.totals.over90, 'bg-red-50 text-red-800'],
+                ] as const).map(([label, amount, colorClass]) => (
+                  <div key={label} className={`rounded-xl p-3 ${colorClass}`}>
+                    <p className="text-xs font-semibold">{label}</p>
+                    <p className="text-lg font-black mt-1">{formatPeso(amount)}</p>
+                  </div>
+                ))}
+              </div>
+              {invoicesLoading || allInvoicePaymentsLoading ? (
+                <p className="py-5 text-center text-sm text-neutral-500">Loading receivables…</p>
+              ) : receivablesAging.invoices.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-neutral-200 bg-neutral-50/70 p-5 text-center">
+                  <p className="text-sm font-semibold text-neutral-700">No outstanding receivables</p>
+                  <p className="text-xs text-neutral-500 mt-1">All issued invoices are fully paid, or there are no unpaid invoices yet.</p>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead><tr className="border-b border-neutral-200 text-left text-xs uppercase tracking-wide text-neutral-500"><th className="py-3 pr-3">Invoice</th><th className="py-3 pr-3">Client</th><th className="py-3 pr-3">Due date</th><th className="py-3 pr-3 text-right">Balance</th><th className="py-3 text-right">Aging</th></tr></thead>
+                    <tbody>
+                      {receivablesAging.invoices.map(invoice => (
+                        <tr key={invoice.id} className="border-b border-neutral-100 last:border-0">
+                          <td className="py-3 pr-3 font-semibold text-neutral-800">{invoice.invoice_number}</td>
+                          <td className="py-3 pr-3 text-neutral-700">{invoice.client_name}</td>
+                          <td className="py-3 pr-3 text-neutral-600">{invoice.due_date || 'Not set'}</td>
+                          <td className="py-3 pr-3 text-right font-bold text-neutral-900">{formatPeso(invoice.balance)}</td>
+                          <td className="py-3 text-right text-neutral-600">{invoice.due_date ? (invoice.overdueDays > 0 ? `${invoice.overdueDays} days overdue` : 'Current') : 'No due date'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              <div className="mt-4 flex justify-end"><button type="button" onClick={() => setActiveTab('invoices')} className="text-xs font-bold text-neutral-700 hover:underline">View invoices →</button></div>
             </div>
 
             <div className={`${t.cardBg} p-6 rounded-2xl shadow-xs border ${t.cardBorder} mb-8`}>
@@ -4868,6 +5082,46 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
             )}
           </div>
           </>
+        )}
+
+        {activeTab === 'bank-reconciliation' && (
+          <div className={`${t.cardBg} p-6 rounded-2xl shadow-xs border ${t.cardBorder} space-y-6`}>
+            <div>
+              <h1 className="text-2xl font-black text-neutral-900">🏦 Bank Reconciliation</h1>
+              <p className="mt-1 text-sm text-neutral-500">Upload monthly MariBank or GCash PDF statements. Personal transactions remain private and are not posted to your business books.</p>
+            </div>
+            <form onSubmit={handleBankStatementUpload} className="rounded-2xl border border-neutral-200 bg-neutral-50 p-5 space-y-4">
+              <h2 className="font-bold text-neutral-900">Upload monthly statement</h2>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <label className="text-xs font-bold text-neutral-600">BANK / E-WALLET
+                  <select value={bankName} onChange={e => setBankName(e.target.value as 'maribank' | 'gcash')} className="mt-1 w-full rounded-xl border border-neutral-300 bg-white px-3 py-3 text-sm font-normal text-neutral-900">
+                    <option value="maribank">MariBank</option>
+                    <option value="gcash">GCash</option>
+                  </select>
+                </label>
+                <label className="text-xs font-bold text-neutral-600">STATEMENT MONTH
+                  <input type="month" required value={bankStatementMonth} onChange={e => setBankStatementMonth(e.target.value)} className="mt-1 w-full rounded-xl border border-neutral-300 bg-white px-3 py-3 text-sm font-normal text-neutral-900" />
+                </label>
+              </div>
+              <label className="block text-xs font-bold text-neutral-600">PDF STATEMENT (MAX 25 MB)
+                <input type="file" accept="application/pdf,.pdf" onChange={e => setBankUploadFile(e.target.files?.[0] || null)} className="mt-1 block w-full rounded-xl border border-neutral-300 bg-white p-3 text-sm font-normal text-neutral-800" />
+              </label>
+              {bankUploadFile && <p className="text-xs text-neutral-600">Selected: {bankUploadFile.name} · {(bankUploadFile.size / 1024 / 1024).toFixed(2)} MB</p>}
+              <p className="text-xs text-neutral-500">Your PDF is stored in a private bucket. The system checks its SHA-256 fingerprint to prevent uploading the exact same file twice.</p>
+              {bankReconciliationError && <p role="alert" className="text-sm text-red-700">{bankReconciliationError}</p>}
+              {bankReconciliationMessage && <p role="status" className="text-sm text-green-700">{bankReconciliationMessage}</p>}
+              <button type="submit" disabled={!bankUploadFile || bankUploadBusy} className={`rounded-xl px-5 py-3 text-sm font-bold text-white ${t.accentBtn} disabled:cursor-not-allowed disabled:opacity-50`}>
+                {bankUploadBusy ? 'Uploading securely…' : 'Upload PDF Statement'}
+              </button>
+            </form>
+            <section className="space-y-3">
+              <div className="flex items-center justify-between gap-3"><h2 className="text-lg font-bold text-neutral-900">Uploaded statements</h2><button type="button" onClick={() => user?.id && loadBankStatements(user.id)} className="text-sm font-semibold underline">Refresh</button></div>
+              {bankStatementsLoading ? <p className="text-sm text-neutral-500">Loading statements…</p> : bankStatements.length === 0 ? <div className="rounded-xl border border-dashed border-neutral-300 p-8 text-center text-sm text-neutral-500">No bank statements uploaded yet.</div> : (
+                <div className="overflow-x-auto rounded-xl border border-neutral-200"><table className="w-full min-w-[620px] text-left text-sm"><thead className="bg-neutral-50 text-xs uppercase text-neutral-500"><tr><th className="p-3">Provider</th><th className="p-3">Month</th><th className="p-3">File</th><th className="p-3">Status</th></tr></thead><tbody>{bankStatements.map(statement => <tr key={statement.id} className="border-t border-neutral-100"><td className="p-3 font-semibold">{statement.bank_name === 'maribank' ? 'MariBank' : 'GCash'}</td><td className="p-3">{new Date(`${statement.statement_month}T00:00:00`).toLocaleDateString('en-PH', { month: 'long', year: 'numeric' })}</td><td className="p-3 max-w-[260px] truncate" title={statement.file_name}>{statement.file_name}</td><td className="p-3"><span className="rounded-full bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-800">{statement.status === 'uploaded' ? 'Uploaded · Awaiting extraction' : statement.status}</span></td></tr>)}</tbody></table></div>
+              )}
+            </section>
+            <div className="rounded-xl border border-blue-200 bg-blue-50 p-4 text-sm text-blue-900"><strong>Current stage:</strong> Secure PDF upload and statement tracking are ready. PDF transaction extraction, AI classification, manual approval, and Cash Book matching are not enabled yet. They will be added only after the server-side extraction workflow is implemented and tested.</div>
+          </div>
         )}
 
         {activeTab === 'settings' && (
