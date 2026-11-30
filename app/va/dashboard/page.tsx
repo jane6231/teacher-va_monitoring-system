@@ -247,10 +247,11 @@ const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
 const [viewingInvoice, setViewingInvoice] = useState<VAInvoice | null>(null);
 const [issuingInvoice, setIssuingInvoice] = useState(false);
 const [invoicePayments, setInvoicePayments] = useState<any[]>([]);
+const [allInvoicePayments, setAllInvoicePayments] = useState<any[]>([]);
 const [showPaymentForm, setShowPaymentForm] = useState(false);
 const [paymentAmount, setPaymentAmount] = useState('');
 const [paymentDate, setPaymentDate] = useState('');
-const [paymentMethod, setPaymentMethod] = useState('Bank Transfer');
+const [paymentMethod, setPaymentMethod] = useState('');
 const [paymentReference, setPaymentReference] = useState('');
 const [paymentReceiptUrl, setPaymentReceiptUrl] = useState('');
 const [paymentSaving, setPaymentSaving] = useState(false);
@@ -951,6 +952,7 @@ await loadClients(user.id);
 await loadTimeEntries(user.id);
 await loadProjects(user.id);
 await loadInvoices(user.id);
+await loadAllInvoicePayments(user.id);
 await loadDocuments(user.id);
 await loadBIRAdjustments(user.id);
 await loadCashTransactions(user.id);
@@ -1007,15 +1009,20 @@ const monthlyRevenueData = chartReferenceDate
           0
         );
 
-      // Include manual BIR income entries alongside billable time-tracker income.
+      // Include manual BIR income entries and actual invoice collections.
+      // Invoice payments are grouped by the date the money was received.
       const manualIncome = birAdjustments
         .filter(item => item.income_date?.slice(0, 7) === monthKey)
         .reduce((total, item) => total + (Number(item.amount) || 0), 0);
 
+      const invoicePaymentIncome = allInvoicePayments
+        .filter(payment => payment.payment_date?.slice(0, 7) === monthKey)
+        .reduce((total, payment) => total + (Number(payment.amount) || 0), 0);
+
       return {
         month: date.toLocaleDateString('en-US', { month: 'short' }),
         monthKey,
-        revenue: billableTimeIncome + manualIncome,
+        revenue: billableTimeIncome + manualIncome + invoicePaymentIncome,
       };
     })
   : [];
@@ -1048,6 +1055,12 @@ const totalRecordedRevenue =
     .filter(item => item.income_date?.slice(0, 4) === currentCalendarYearString)
     .reduce(
       (total, item) => total + (Number(item.amount) || 0),
+      0
+    ) +
+  allInvoicePayments
+    .filter(payment => payment.payment_date?.slice(0, 4) === currentCalendarYearString)
+    .reduce(
+      (total, payment) => total + (Number(payment.amount) || 0),
       0
     );
 
@@ -1730,12 +1743,26 @@ const loadInvoicePayments = async (invoiceId: string) => {
   }
 };
 
+const loadAllInvoicePayments = async (userId: string) => {
+  const { data, error } = await supabase
+    .from('va_invoice_payments')
+    .select('*')
+    .eq('user_id', userId)
+    .order('payment_date', { ascending: false });
+  if (error) {
+    setInvoiceError(error.message);
+    setAllInvoicePayments([]);
+    return;
+  }
+  setAllInvoicePayments(data || []);
+};
+
 const openInvoiceDetails = async (invoice: VAInvoice) => {
   setViewingInvoice(invoice);
   setShowPaymentForm(false);
   setPaymentAmount('');
   setPaymentDate(new Date().toISOString().slice(0, 10));
-  setPaymentMethod('Bank Transfer');
+  setPaymentMethod('');
   setPaymentReference('');
   setPaymentReceiptUrl('');
   setPaymentError('');
@@ -1751,8 +1778,8 @@ const saveInvoicePayment = async () => {
     setPaymentError(`Enter an amount greater than zero and not more than the remaining balance (${formatPeso(balance)}).`);
     return;
   }
-  if (!paymentDate) {
-    setPaymentError('Enter the date the payment was received.');
+  if (!paymentDate || !paymentMethod) {
+    setPaymentError('Choose a payment date and payment method.');
     return;
   }
   setPaymentSaving(true);
@@ -1780,6 +1807,7 @@ const saveInvoicePayment = async () => {
   setPaymentReference('');
   setPaymentReceiptUrl('');
   await loadInvoicePayments(viewingInvoice.id);
+  await loadAllInvoicePayments(user.id);
   await loadCashTransactions(user.id);
 };
 
@@ -2141,7 +2169,7 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
             <div className={`${t.cardBg} p-6 rounded-2xl shadow-xs border ${t.cardBorder} mb-8`}>
               <div className="mb-6">
                 <h2 className="text-lg font-black text-neutral-900">📈 Monthly Income Overview</h2>
-                <p className="text-sm text-neutral-500 mt-1">Billable time-tracker earnings plus manual reportable-income entries</p>
+                <p className="text-sm text-neutral-500 mt-1">Billable time earnings, manual BIR income, and actual invoice payments</p>
               </div>
               <div className="flex items-end justify-between gap-3 h-56">
                 {monthlyRevenueData.map((item) => (
@@ -2431,6 +2459,7 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
                       className="w-full rounded-xl border border-neutral-200 bg-white px-4 py-2.5 text-sm outline-none focus:ring-2 focus:ring-amber-500"
                     >
                       <option value="pending">Pending</option>
+              <option value="paid" disabled>Paid (record payment)</option>
                       <option value="in_progress">In Progress</option>
                       <option value="completed">Completed</option>
                     </select>
@@ -3184,7 +3213,6 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
             >
               <option value="draft">Draft</option>
               <option value="pending">Pending</option>
-              <option value="paid">Paid</option>
               <option value="overdue">Overdue</option>
             </select>
           </div>
@@ -3291,17 +3319,20 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
                   })}
                 </p>
                 
-               <div className="flex items-center gap-2 mt-2 sm:justify-end">
-  <span className="text-xs font-semibold">
-    {invoice.status === 'draft'
-      ? 'Draft'
-      : invoice.status === 'pending'
-        ? 'Issued / Unpaid'
-        : invoice.status === 'paid'
-          ? 'Paid'
-          : 'Overdue'}
-  </span>
-
+               <div className="mt-2 space-y-1 sm:text-right">
+  {(() => {
+    const paid = allInvoicePayments.filter((payment: any) => payment.invoice_id === invoice.id).reduce((sum: number, payment: any) => sum + Number(payment.amount || 0), 0);
+    const balance = Math.max(0, Number(invoice.amount) - paid);
+    const statusLabel = invoice.status === 'draft' ? 'Draft' : balance <= 0 ? 'Paid' : paid > 0 ? 'Partially Paid' : invoice.status === 'overdue' ? 'Overdue' : 'Issued / Unpaid';
+    return <>
+      <span className={`text-xs font-bold ${balance <= 0 && invoice.status !== 'draft' ? 'text-green-700' : paid > 0 ? 'text-amber-700' : 'text-neutral-600'}`}>{statusLabel}</span>
+      {invoice.status !== 'draft' && <div className="text-xs text-neutral-500">Paid: {formatPeso(paid)} · Balance: {formatPeso(balance)}</div>}
+    </>;
+  })()}
+  <div className="flex flex-wrap items-center gap-2 mt-2 sm:justify-end">
+  {invoice.status !== 'draft' && invoice.status !== 'paid' && (
+    <button type="button" onClick={() => openInvoiceDetails(invoice)} className="rounded-lg border border-green-200 bg-green-50 px-3 py-2 text-xs font-bold text-green-700 hover:bg-green-100">+ Record Payment</button>
+  )}
   <button
     type="button"
     onClick={() => openInvoiceDetails(invoice)}
@@ -3326,6 +3357,7 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
 </div>
               </div>
             </div>
+          </div>
           </div>
         ))}
       </div>
@@ -3506,7 +3538,8 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
                   <input type="date" value={paymentDate} onChange={e => setPaymentDate(e.target.value)} className="mt-1 w-full rounded-lg border border-neutral-300 bg-white p-2.5 text-sm" />
                 </label>
                 <label className="text-xs font-bold text-neutral-600">Payment Method
-                  <select value={paymentMethod} onChange={e => setPaymentMethod(e.target.value)} className="mt-1 w-full rounded-lg border border-neutral-300 bg-white p-2.5 text-sm">
+                  <select required value={paymentMethod} onChange={e => setPaymentMethod(e.target.value)} className="mt-1 w-full rounded-lg border border-neutral-300 bg-white p-2.5 text-sm">
+                    <option value="">Select payment method</option>
                     {['Bank Transfer','GCash','Maya','Cash','PayPal','Other'].map(method => <option key={method}>{method}</option>)}
                   </select>
                 </label>
@@ -4373,6 +4406,59 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
     </table>
   </div>
 </div>
+
+    {/* INVOICE PAYMENT REPORT */}
+    <section id="invoice-payment-report" className="mt-8 rounded-2xl border border-neutral-200 bg-white p-6">
+      <style>{`@media print { body * { visibility: hidden !important; } #invoice-payment-report, #invoice-payment-report * { visibility: visible !important; } #invoice-payment-report { position: absolute; left: 0; top: 0; width: 100%; border: 0 !important; } #invoice-payment-report .no-print { display: none !important; } }`}</style>
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-5">
+        <div>
+          <h2 className="text-xl font-black text-neutral-900">💰 Invoice Payment Report</h2>
+          <p className="text-sm text-neutral-500">Collections based on actual recorded invoice payments</p>
+        </div>
+        <div className="no-print flex flex-wrap gap-2">
+          <input aria-label="Payment report month" type="month" value={reportMonth} onChange={e => setReportMonth(e.target.value)} className="rounded-xl border border-neutral-300 px-3 py-2 text-sm" />
+          <button type="button" onClick={() => window.print()} className="rounded-xl bg-neutral-900 px-4 py-2 text-sm font-bold text-white">Export PDF</button>
+          <button type="button" onClick={() => {
+            const rows = allInvoicePayments.filter((payment: any) => !reportMonth || payment.payment_date?.slice(0, 7) === reportMonth).map((payment: any) => {
+              const invoice = invoices.find(item => item.id === payment.invoice_id);
+              return [payment.payment_date, invoice?.invoice_number || '', invoice?.client_name || '', payment.payment_method || '', payment.reference_no || '', Number(payment.amount || 0).toFixed(2)];
+            });
+            const csv = [['Payment Date','Invoice Number','Client','Payment Method','Reference','Amount (PHP)'], ...rows].map(row => row.map(value => `"${String(value).replace(/"/g, '""')}"`).join(',')).join('\r\n');
+            const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a'); link.href = url; link.download = `invoice-payment-report-${reportMonth || 'all'}.csv`; link.click(); URL.revokeObjectURL(url);
+          }} className="rounded-xl border border-neutral-300 px-4 py-2 text-sm font-bold">Export Excel (CSV)</button>
+        </div>
+      </div>
+      {(() => {
+        const rows = allInvoicePayments.filter((payment: any) => !reportMonth || payment.payment_date?.slice(0, 7) === reportMonth);
+        const total = rows.reduce((sum: number, payment: any) => sum + Number(payment.amount || 0), 0);
+        const totalCollected = allInvoicePayments.reduce((sum: number, payment: any) => sum + Number(payment.amount || 0), 0);
+        const outstanding = invoices.filter(invoice => invoice.status !== 'draft').reduce((sum, invoice) => {
+          const paid = allInvoicePayments.filter((payment: any) => payment.invoice_id === invoice.id).reduce((value: number, payment: any) => value + Number(payment.amount || 0), 0);
+          return sum + Math.max(0, Number(invoice.amount) - paid);
+        }, 0);
+        return <>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-6">
+            <div className="rounded-xl bg-green-50 p-4"><p className="text-xs font-bold text-green-700">SELECTED MONTH COLLECTIONS</p><p className="mt-2 text-2xl font-black text-green-800">{formatPeso(total)}</p></div>
+            <div className="rounded-xl bg-blue-50 p-4"><p className="text-xs font-bold text-blue-700">ALL-TIME COLLECTIONS</p><p className="mt-2 text-2xl font-black text-blue-800">{formatPeso(totalCollected)}</p></div>
+            <div className="rounded-xl bg-amber-50 p-4"><p className="text-xs font-bold text-amber-700">OUTSTANDING INVOICES</p><p className="mt-2 text-2xl font-black text-amber-800">{formatPeso(outstanding)}</p></div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-left">
+              <thead className="bg-neutral-50 text-neutral-600"><tr><th className="p-3">Payment Date</th><th className="p-3">Invoice</th><th className="p-3">Client</th><th className="p-3">Method</th><th className="p-3">Reference</th><th className="p-3 text-right">Amount</th></tr></thead>
+              <tbody>{rows.length === 0 ? <tr><td colSpan={6} className="p-8 text-center text-neutral-500">No invoice payments recorded for this period.</td></tr> : rows.map((payment: any) => {
+                const invoice = invoices.find(item => item.id === payment.invoice_id);
+                return <tr key={payment.id} className="border-t border-neutral-200"><td className="p-3 whitespace-nowrap">{payment.payment_date}</td><td className="p-3">{invoice?.invoice_number || '—'}</td><td className="p-3">{invoice?.client_name || '—'}</td><td className="p-3">{payment.payment_method}</td><td className="p-3">{payment.reference_no || '—'}</td><td className="p-3 text-right font-semibold">{formatPeso(Number(payment.amount))}</td></tr>;
+              })}</tbody>
+              <tfoot className="border-t-2 border-neutral-300 font-black"><tr><td colSpan={5} className="p-3 text-right">SELECTED PERIOD TOTAL</td><td className="p-3 text-right">{formatPeso(total)}</td></tr></tfoot>
+            </table>
+          </div>
+          <p className="mt-3 text-xs text-neutral-500">CSV export opens in Excel. PDF export uses your browser's Print / Save as PDF function.</p>
+        </>;
+      })()}
+    </section>
+
 
   </div>
 )}
