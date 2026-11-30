@@ -70,7 +70,10 @@ type VAInvoice = {
   amount: number;
   issue_date: string;
   due_date: string | null;
-  status: 'draft' | 'pending' | 'paid' | 'overdue';
+  status: 'draft' | 'pending' | 'paid' | 'overdue' | 'void';
+  void_reason?: string | null;
+  voided_at?: string | null;
+  voided_by?: string | null;
   receipt_url: string | null;
   project_id?: string | null;
   payment_terms?: string | null;
@@ -1036,10 +1039,20 @@ const monthlyRevenueData = chartReferenceDate
         .filter(item => item.income_date?.slice(0, 7) === monthKey)
         .reduce((total, item) => total + (Number(item.amount) || 0), 0);
 
+      // Include actual invoice payments received through the Cash Book.
+      // Partial payments are counted on their actual receipt dates.
+      const invoicePaymentIncome = cashTransactions
+        .filter(entry =>
+          entry.transaction_type === 'receipt' &&
+          entry.category === 'Client Invoice Payment' &&
+          entry.transaction_date?.slice(0, 7) === monthKey
+        )
+        .reduce((total, entry) => total + (Number(entry.amount) || 0), 0);
+
       return {
         month: date.toLocaleDateString('en-US', { month: 'short' }),
         monthKey,
-        revenue: billableTimeIncome + manualIncome,
+        revenue: billableTimeIncome + manualIncome + invoicePaymentIncome,
       };
     })
   : [];
@@ -1072,6 +1085,17 @@ const totalRecordedRevenue =
     .filter(item => item.income_date?.slice(0, 4) === currentCalendarYearString)
     .reduce(
       (total, item) => total + (Number(item.amount) || 0),
+      0
+    ) +
+  cashTransactions
+    .filter(
+      entry =>
+        entry.transaction_type === 'receipt' &&
+        entry.category === 'Client Invoice Payment' &&
+        entry.transaction_date?.slice(0, 4) === currentCalendarYearString
+    )
+    .reduce(
+      (total, entry) => total + (Number(entry.amount) || 0),
       0
     );
 
@@ -1605,6 +1629,7 @@ const resetInvoiceForm = () => {
 
 
 const openEditInvoiceForm = (invoice: VAInvoice) => {
+  if (invoice.status === 'void') return;
   setEditingInvoiceId(invoice.id);
 
   setInvoiceClient(invoice.client_name);
@@ -1626,6 +1651,10 @@ const handleSaveInvoice = async (
   event.preventDefault();
 
   if (!user) return;
+  if (editingInvoiceId && invoices.some(item => item.id === editingInvoiceId && item.status === 'void')) {
+    setInvoiceError('Voided invoices are locked and cannot be edited.');
+    return;
+  }
 
   setInvoiceError('');
 
@@ -1768,7 +1797,7 @@ const openInvoiceDetails = async (invoice: VAInvoice) => {
 };
 
 const saveInvoicePayment = async () => {
-  if (!user || !viewingInvoice || viewingInvoice.status === 'draft' || viewingInvoice.status === 'paid' || paymentSaving) return;
+  if (!user || !viewingInvoice || viewingInvoice.status === 'draft' || viewingInvoice.status === 'paid' || viewingInvoice.status === 'void' || paymentSaving) return;
   const amount = Number(paymentAmount);
   const alreadyPaid = invoicePayments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
   const balance = Math.max(0, Number(viewingInvoice.amount) - alreadyPaid);
@@ -1810,17 +1839,45 @@ const saveInvoicePayment = async () => {
   await loadInvoicePaymentLinks(user.id);
 };
 
-const handleDeleteInvoice = async (invoiceId: string) => {
-  if (!user || !window.confirm('Delete this invoice? This cannot be undone.')) return;
-  setInvoiceError('');
-  const { error } = await supabase.from('va_invoices')
-    .delete().eq('id', invoiceId).eq('user_id', user.id);
-  if (error) {
-    setInvoiceError(error.message);
+const handleDeleteInvoice = async (invoice: VAInvoice) => {
+  if (!user || invoice.status === 'void') return;
+  const reason = window.prompt(
+    `Why are you voiding invoice ${invoice.invoice_number}? This reason will be permanently recorded in the audit history and shown in the invoice list.`
+  );
+  if (reason === null) return;
+  if (!reason.trim()) {
+    setInvoiceError('A reason is required before an invoice can be voided.');
     return;
   }
-  setInvoices(prev => prev.filter(invoice => invoice.id !== invoiceId));
-  if (viewingInvoice?.id === invoiceId) setViewingInvoice(null);
+  const confirmed = window.confirm(
+    `Void invoice ${invoice.invoice_number}? The invoice number, payments, and journal history will be retained. This action cannot be undone.`
+  );
+  if (!confirmed) return;
+
+  setInvoiceError('');
+  const { data, error } = await supabase.rpc('void_va_invoice', {
+    p_invoice_id: invoice.id,
+    p_reason: reason.trim(),
+  });
+  if (error) {
+    setInvoiceError(`Could not void invoice: ${error.message}. Make sure the invoice-void migration has been run.`);
+    return;
+  }
+
+  const updatedInvoice = (data?.invoice || data) as VAInvoice | undefined;
+  if (updatedInvoice?.id) {
+    setInvoices(prev => prev.map(item => item.id === updatedInvoice.id ? updatedInvoice : item));
+    if (viewingInvoice?.id === updatedInvoice.id) {
+      setViewingInvoice(updatedInvoice);
+      setShowPaymentForm(false);
+    }
+  } else {
+    // Refresh rather than removing the record if the RPC response shape differs.
+    const { data: refreshed, error: refreshError } = await supabase
+      .from('va_invoices').select('*').eq('user_id', user.id)
+      .order('created_at', { ascending: false });
+    if (!refreshError) setInvoices((refreshed || []) as VAInvoice[]);
+  }
 };
 
 
@@ -2168,7 +2225,7 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
             <div className={`${t.cardBg} p-6 rounded-2xl shadow-xs border ${t.cardBorder} mb-8`}>
               <div className="mb-6">
                 <h2 className="text-lg font-black text-neutral-900">📈 Monthly Income Overview</h2>
-                <p className="text-sm text-neutral-500 mt-1">Billable time-tracker earnings plus manual reportable-income entries</p>
+                <p className="text-sm text-neutral-500 mt-1">Billable time-tracker earnings, manual reportable income, and invoice payments received</p>
               </div>
               <div className="flex items-end justify-between gap-3 h-56">
                 {monthlyRevenueData.map((item) => (
@@ -3309,6 +3366,13 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
                   Issued: {invoice.issue_date}
                   {invoice.due_date && ` | Due: ${invoice.due_date}`}
                 </p>
+                {invoice.status === 'void' && (
+                  <div className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2">
+                    <p className="text-xs font-bold text-red-700">VOIDED — retained for audit</p>
+                    <p className="text-xs text-red-700 mt-1">Reason: {invoice.void_reason || 'No reason recorded'}</p>
+                    {invoice.voided_at && <p className="text-[11px] text-red-600 mt-1">Voided: {new Date(invoice.voided_at).toLocaleString()}</p>}
+                  </div>
+                )}
               </div>
 
               <div className="sm:text-right">
@@ -3320,7 +3384,9 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
                 
                <div className="flex items-center gap-2 mt-2 sm:justify-end">
   <span className="text-xs font-semibold">
-    {invoice.status === 'draft'
+    {invoice.status === 'void'
+      ? 'VOID'
+      : invoice.status === 'draft'
       ? 'Draft'
       : invoice.status === 'pending'
         ? 'Issued / Unpaid'
@@ -3336,20 +3402,20 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
   >
     View Invoice
   </button>
-  <button
+  {invoice.status !== 'void' && <button
   type="button"
   onClick={() => openEditInvoiceForm(invoice)}
   className="rounded-lg border border-amber-200 px-3 py-2 text-xs font-semibold text-amber-700 hover:bg-amber-50"
 >
   Edit
-</button>
-  <button
+</button>}
+  {invoice.status !== 'void' && <button
     type="button"
-    onClick={() => handleDeleteInvoice(invoice.id)}
+    onClick={() => handleDeleteInvoice(invoice)}
     className="rounded-lg border border-red-200 px-3 py-2 text-xs font-semibold text-red-600 hover:bg-red-50"
   >
-    Delete
-  </button>
+    Void Invoice
+  </button>}
 </div>
               </div>
             </div>
@@ -3492,6 +3558,13 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
           </p>
         </div>
 
+        {viewingInvoice.status === 'void' && (
+          <div className="rounded-lg border border-red-200 bg-red-50 p-3">
+            <p className="text-sm font-bold text-red-700">Invoice voided — audit record retained</p>
+            <p className="text-sm text-red-700 mt-1">Reason: {viewingInvoice.void_reason || 'No reason recorded'}</p>
+            {viewingInvoice.voided_at && <p className="text-xs text-red-600 mt-1">Voided: {new Date(viewingInvoice.voided_at).toLocaleString()}</p>}
+          </div>
+        )}
         <div className="border-t border-neutral-200 pt-4 space-y-3">
           <div className="flex items-center justify-between gap-3">
             <h3 className="font-bold text-neutral-900">Payment History</h3>
@@ -3518,7 +3591,7 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
             </div>
           ) : <p className="text-sm text-neutral-500">No payments recorded yet.</p>}
           {paymentError && <p role="alert" className="text-sm text-red-700">{paymentError}</p>}
-          {viewingInvoice.status !== 'draft' && viewingInvoice.status !== 'paid' && (
+          {viewingInvoice.status !== 'draft' && viewingInvoice.status !== 'paid' && viewingInvoice.status !== 'void' && (
             <button type="button" onClick={() => setShowPaymentForm(v => !v)} className="rounded-lg border border-neutral-300 px-4 py-2 text-sm font-semibold">
               {showPaymentForm ? 'Cancel Payment' : '+ Record Payment'}
             </button>
@@ -3555,7 +3628,9 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
         <div>
           <p className="text-xs text-neutral-500">Payment Status</p>
           <p className="font-bold">
-            {viewingInvoice.status === 'draft'
+            {viewingInvoice.status === 'void'
+              ? 'VOID — retained for audit'
+              : viewingInvoice.status === 'draft'
               ? 'Draft — not yet issued'
               : viewingInvoice.status === 'pending'
                 ? (invoicePayments.reduce((sum, p) => sum + Number(p.amount || 0), 0) > 0 ? 'Partially paid' : 'Issued — awaiting payment')
