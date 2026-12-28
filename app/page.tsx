@@ -21,10 +21,10 @@ export default function Home() {
         <div className="space-y-3 pt-2">
 
           <Link
-            href="/auth/login"
+           href="/auth/sign-up"
             className="block w-full rounded-md bg-neutral-900 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-neutral-800"
           >
-            Access your portal
+           Get Started / Sign Up
           </Link>
 
           <Link
