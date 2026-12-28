@@ -7,17 +7,12 @@ export async function POST(req: Request) {
   const fail = (error: string, status = 400) =>
     NextResponse.json({ error }, { status });
 
-  // 1. Verify request origin
   const requestOrigin = req.headers.get('origin');
 
-  if (
-    !requestOrigin ||
-    requestOrigin !== new URL(req.url).origin
-  ) {
+  if (!requestOrigin || requestOrigin !== new URL(req.url).origin) {
     return fail('Invalid origin.', 403);
   }
 
-  // 2. Verify authenticated user
   const supabase = await createClient();
 
   const {
@@ -29,7 +24,6 @@ export async function POST(req: Request) {
     return fail('Please sign in.', 401);
   }
 
-  // 3. Verify VA role
   const { data: role, error: roleError } = await supabase
     .from('user_roles')
     .select('role')
@@ -46,8 +40,7 @@ export async function POST(req: Request) {
     return fail('VA access required.', 403);
   }
 
-  // 4. Validate request body
-  let body: { clientId?: string };
+  let body: unknown;
 
   try {
     body = await req.json();
@@ -55,7 +48,11 @@ export async function POST(req: Request) {
     return fail('Invalid request body.');
   }
 
-  const clientId = body.clientId;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return fail('Invalid request body.');
+  }
+
+  const clientId = (body as { clientId?: unknown }).clientId;
 
   if (
     typeof clientId !== 'string' ||
@@ -64,7 +61,6 @@ export async function POST(req: Request) {
     return fail('Invalid client ID.');
   }
 
-  // 5. Verify client ownership and email
   const { data: client, error: clientError } = await supabase
     .from('va_clients')
     .select('id, email')
@@ -81,20 +77,18 @@ export async function POST(req: Request) {
     return fail('Client not found or access denied.', 404);
   }
 
-  const email = client.email?.trim();
+  const email = client.email?.trim().toLowerCase();
 
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return fail('A valid client email is required.');
   }
 
-  // 6. Verify server configuration
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const siteUrl = process.env.PORTAL_SITE_URL;
 
   if (!key || !supabaseUrl || !siteUrl) {
-    console.error('Missing server environment configuration.');
-    return fail('Server configuration missing.', 503);
+    return fail('Invitation service is unavailable.', 503);
   }
 
   let redirectTo: string;
@@ -117,70 +111,155 @@ export async function POST(req: Request) {
     return fail('Invalid portal URL configuration.', 503);
   }
 
-  // 7. Create privileged Supabase client
-  const admin = adminClient(
-    supabaseUrl,
-    key,
-    {
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false,
-      },
-    }
-  );
+  const admin = adminClient(supabaseUrl, key, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+  });
 
-  // 8. Check whether client is already linked
-  const { data: existing, error: existingError } = await admin
-    .from('portal_accounts')
-    .select('client_id')
-    .eq('client_id', client.id)
-    .maybeSingle();
+  const {
+    data: invitationId,
+    error: reservationError,
+  } = await admin.rpc('portal_reserve_invitation', {
+    p_owner_id: user.id,
+    p_client_id: clientId,
+  });
 
-  if (existingError) {
-    console.error('Portal account lookup failed:', existingError);
-    return fail('Unable to check existing portal account.', 500);
-  }
+  if (reservationError || !invitationId) {
+    console.error(
+      'Invitation reservation failed:',
+      reservationError?.code
+    );
 
-  if (existing) {
-    return fail('This client is already linked.', 409);
-  }
-
-  // 9. Send invitation
-  const { data: invitation, error: inviteError } =
-    await admin.auth.admin.inviteUserByEmail(email, {
-      redirectTo,
-    });
-
-  if (inviteError || !invitation.user) {
-    console.error('Client invitation failed:', inviteError);
     return fail(
-      inviteError?.message || 'Unable to send invitation.',
-      400
+      'Unable to reserve invitation. The client or email may already be registered or have a pending invitation.',
+      409
     );
   }
 
-  // 10. Atomically link client and assign client role
-  const { error: linkError } = await admin.rpc(
-    'portal_link_invited_account',
-    {
-      p_owner_id: user.id,
-      p_client_id: client.id,
-      p_account_id: invitation.user.id,
-    }
-  );
+  const markForRepair = async () => {
+    try {
+      const { error } = await admin.rpc(
+        'portal_mark_invitation_for_repair',
+        {
+          p_invitation_id: invitationId,
+        }
+      );
 
-  if (linkError) {
-    console.error('Secure client linking failed:', linkError);
+      if (error) {
+        console.error(
+          'Unable to mark invitation for repair:',
+          error.code
+        );
+      }
+    } catch {
+      console.error('Invitation repair status update failed.');
+    }
+  };
+
+  try {
+    const {
+      data: reservation,
+      error: lookupError,
+    } = await admin
+      .from('portal_invitations')
+      .select('email, status')
+      .eq('id', invitationId)
+      .single();
+
+    if (
+      lookupError ||
+      !reservation ||
+      reservation.status !== 'pending' ||
+      reservation.email !== email
+    ) {
+      await markForRepair();
+
+      return fail(
+        'Invitation details could not be verified. Administrator review is required.',
+        409
+      );
+    }
+
+    const {
+      data: invitation,
+      error: inviteError,
+    } = await admin.auth.admin.inviteUserByEmail(
+      reservation.email,
+      { redirectTo }
+    );
+
+    if (inviteError || !invitation.user) {
+      console.error(
+        'Invitation request failed:',
+        inviteError?.code
+      );
+
+      await markForRepair();
+
+      return fail(
+        'Invitation could not be completed. Administrator review is required before retrying.',
+        500
+      );
+    }
+
+    const { error: recordError } = await admin.rpc(
+      'portal_record_invited_account',
+      {
+        p_invitation_id: invitationId,
+        p_account_id: invitation.user.id,
+      }
+    );
+
+    if (recordError) {
+      console.error(
+        'Invited account recording failed:',
+        recordError.code
+      );
+
+      await markForRepair();
+
+      return fail(
+        'Invitation requires administrator review before account linking can continue.',
+        500
+      );
+    }
+
+    const { error: completionError } = await admin.rpc(
+      'portal_complete_invitation',
+      {
+        p_invitation_id: invitationId,
+        p_account_id: invitation.user.id,
+      }
+    );
+
+    if (completionError) {
+      console.error(
+        'Invitation completion failed:',
+        completionError.code
+      );
+
+      await markForRepair();
+
+      return fail(
+        'Invitation was requested, but account linking requires administrator review.',
+        500
+      );
+    }
+
+    return NextResponse.json({
+      ok: true,
+      message: 'Client invitation requested and account linked successfully.',
+    });
+  } catch {
+    console.error('Unexpected invitation workflow failure.');
+
+    await markForRepair();
 
     return fail(
-      'Invitation was sent, but account linking failed. Administrator repair is required before retrying.',
+      'Invitation could not be completed. Administrator review is required.',
       500
     );
   }
-
-  // 11. Success
-  return NextResponse.json({
-    ok: true,
-    message: 'Client invitation sent and account linked successfully.',
-  });
 }
