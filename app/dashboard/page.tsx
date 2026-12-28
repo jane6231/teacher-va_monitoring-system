@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 
-type Role = "teacher" | "va";
+type Role = "teacher" | "va" | "client";
 
 export default function DashboardSelector() {
   const router = useRouter();
@@ -45,7 +45,7 @@ export default function DashboardSelector() {
       const validRoles = (data ?? [])
         .map((item) => item.role)
         .filter((role): role is Role =>
-          role === "teacher" || role === "va"
+          role === "teacher" || role === "va" || role === "client"
         );
 
       setRoles(validRoles);
@@ -87,6 +87,7 @@ export default function DashboardSelector() {
         )}
 
         <div className="grid md:grid-cols-2 gap-6">
+          {roles.includes("client") && <button className="border rounded-xl p-8" onClick={()=>router.push("/client/dashboard")}>Open Client Portal →</button>}
           {roles.includes("teacher") && (
             <button
               onClick={() => router.push("/teacher-dashboard")}

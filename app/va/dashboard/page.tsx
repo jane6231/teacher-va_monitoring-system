@@ -1082,19 +1082,21 @@ async function deleteDocument(documentId: string) {
         tin: user.user_metadata?.invoice_tin || '',
         contactNumber: user.user_metadata?.invoice_contact_number || '',
       });
-await loadTasks(user.id);
-await loadClients(user.id);
-await loadTimeEntries(user.id);
-await loadProjects(user.id);
-await loadInvoices(user.id);
-await loadAllInvoicePayments(user.id);
-await loadDocuments(user.id);
-await loadBIRAdjustments(user.id);
-await loadCashTransactions(user.id);
-await loadJournalEntries(user.id);
-await loadInvoicePaymentLinks(user.id);
-await loadChartAccounts(user.id);
-await loadBankStatements(user.id);
+await Promise.allSettled([
+loadTasks(user.id),
+loadClients(user.id),
+loadTimeEntries(user.id),
+loadProjects(user.id),
+loadInvoices(user.id),
+loadAllInvoicePayments(user.id),
+loadDocuments(user.id),
+loadBIRAdjustments(user.id),
+loadCashTransactions(user.id),
+loadJournalEntries(user.id),
+loadInvoicePaymentLinks(user.id),
+loadChartAccounts(user.id),
+loadBankStatements(user.id)
+]);
       setLoading(false);
     }
     getUser();
@@ -2244,7 +2246,7 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
             </div>
           </div>
 
-          <nav className="space-y-2">
+          <nav className="space-y-2"><a className="block p-3 rounded border border-white/20" href="/va/messages">Messages & Client Portal</a>
             {[
               { id: 'overview', label: 'OVERVIEW', icon: '🏠', items: [{ id: 'dashboard', label: '📊 My Dashboard' }] },
               { id: 'work', label: 'WORK MANAGEMENT', icon: '🗂️', items: [
