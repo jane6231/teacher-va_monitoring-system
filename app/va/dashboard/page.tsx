@@ -1082,21 +1082,19 @@ async function deleteDocument(documentId: string) {
         tin: user.user_metadata?.invoice_tin || '',
         contactNumber: user.user_metadata?.invoice_contact_number || '',
       });
-await Promise.allSettled([
-loadTasks(user.id),
-loadClients(user.id),
-loadTimeEntries(user.id),
-loadProjects(user.id),
-loadInvoices(user.id),
-loadAllInvoicePayments(user.id),
-loadDocuments(user.id),
-loadBIRAdjustments(user.id),
-loadCashTransactions(user.id),
-loadJournalEntries(user.id),
-loadInvoicePaymentLinks(user.id),
-loadChartAccounts(user.id),
-loadBankStatements(user.id)
-]);
+await loadTasks(user.id);
+await loadClients(user.id);
+await loadTimeEntries(user.id);
+await loadProjects(user.id);
+await loadInvoices(user.id);
+await loadAllInvoicePayments(user.id);
+await loadDocuments(user.id);
+await loadBIRAdjustments(user.id);
+await loadCashTransactions(user.id);
+await loadJournalEntries(user.id);
+await loadInvoicePaymentLinks(user.id);
+await loadChartAccounts(user.id);
+await loadBankStatements(user.id);
       setLoading(false);
     }
     getUser();
