@@ -3,16 +3,21 @@ import { createClient } from '@/lib/supabase/server';
 import { createClient as adminClient } from '@supabase/supabase-js';
 import { NextResponse } from 'next/server';
 
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function POST(req: Request) {
   const fail = (error: string, status = 400) =>
     NextResponse.json({ error }, { status });
 
+  // 1. Validate request origin.
   const requestOrigin = req.headers.get('origin');
 
   if (!requestOrigin || requestOrigin !== new URL(req.url).origin) {
     return fail('Invalid origin.', 403);
   }
 
+  // 2. Authenticate the VA.
   const supabase = await createClient();
 
   const {
@@ -31,15 +36,14 @@ export async function POST(req: Request) {
     .eq('role', 'va')
     .maybeSingle();
 
-  if (roleError) {
-    console.error('VA role verification failed:', roleError);
-    return fail('Unable to verify permissions.', 500);
+  if (roleError || !role) {
+    return fail(
+      roleError ? 'Unable to verify permissions.' : 'VA access required.',
+      roleError ? 500 : 403
+    );
   }
 
-  if (!role) {
-    return fail('VA access required.', 403);
-  }
-
+  // 3. Validate request body.
   let body: unknown;
 
   try {
@@ -54,13 +58,11 @@ export async function POST(req: Request) {
 
   const clientId = (body as { clientId?: unknown }).clientId;
 
-  if (
-    typeof clientId !== 'string' ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clientId)
-  ) {
+  if (typeof clientId !== 'string' || !UUID_REGEX.test(clientId)) {
     return fail('Invalid client ID.');
   }
 
+  // 4. Retrieve client owned by this VA.
   const { data: client, error: clientError } = await supabase
     .from('va_clients')
     .select('id, email')
@@ -69,7 +71,7 @@ export async function POST(req: Request) {
     .maybeSingle();
 
   if (clientError) {
-    console.error('Client lookup failed:', clientError);
+    console.error('Client lookup failed:', clientError.code);
     return fail('Unable to retrieve client.', 500);
   }
 
@@ -83,6 +85,7 @@ export async function POST(req: Request) {
     return fail('A valid client email is required.');
   }
 
+  // 5. Verify server environment.
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const siteUrl = process.env.PORTAL_SITE_URL;
@@ -91,22 +94,17 @@ export async function POST(req: Request) {
     return fail('Invitation service is unavailable.', 503);
   }
 
-  let redirectTo: string;
+  let baseUrl: URL;
 
   try {
-    const configuredUrl = new URL(siteUrl);
+    baseUrl = new URL(siteUrl);
 
     if (
-      configuredUrl.protocol !== 'https:' &&
-      configuredUrl.hostname !== 'localhost'
+      baseUrl.protocol !== 'https:' &&
+      baseUrl.hostname !== 'localhost'
     ) {
       return fail('Invalid portal URL configuration.', 503);
     }
-
-    redirectTo = new URL(
-      '/auth/update-password',
-      configuredUrl.origin
-    ).toString();
   } catch {
     return fail('Invalid portal URL configuration.', 503);
   }
@@ -118,6 +116,7 @@ export async function POST(req: Request) {
     },
   });
 
+  // 6. Reserve invitation.
   const {
     data: invitationId,
     error: reservationError,
@@ -133,7 +132,7 @@ export async function POST(req: Request) {
     );
 
     return fail(
-      'Unable to reserve invitation. The client or email may already be registered or have a pending invitation.',
+      'Unable to reserve invitation. Check whether the client is already linked or has a pending invitation.',
       409
     );
   }
@@ -149,20 +148,18 @@ export async function POST(req: Request) {
 
       if (error) {
         console.error(
-          'Unable to mark invitation for repair:',
+          'Invitation repair update failed:',
           error.code
         );
       }
     } catch {
-      console.error('Invitation repair status update failed.');
+      console.error('Invitation repair update failed.');
     }
   };
 
   try {
-    const {
-      data: reservation,
-      error: lookupError,
-    } = await admin
+    // 7. Verify reservation.
+    const { data: reservation, error: lookupError } = await admin
       .from('portal_invitations')
       .select('email, status')
       .eq('id', invitationId)
@@ -177,33 +174,120 @@ export async function POST(req: Request) {
       await markForRepair();
 
       return fail(
-        'Invitation details could not be verified. Administrator review is required.',
+        'Invitation verification failed. Administrator review is required.',
         409
       );
     }
+
+    // 8. Determine whether account already exists.
+    const {
+      data: existingAccountId,
+      error: accountLookupError,
+    } = await admin.rpc('portal_find_existing_account', {
+      p_email: email,
+    });
+
+    if (accountLookupError) {
+      console.error(
+        'Existing account lookup failed:',
+        accountLookupError.code
+      );
+
+      await markForRepair();
+
+      return fail(
+        'Unable to verify client account. Administrator review is required.',
+        500
+      );
+    }
+
+    // 9. Existing account: send magic link.
+    if (existingAccountId) {
+      if (!UUID_REGEX.test(existingAccountId)) {
+        await markForRepair();
+
+        return fail('Invalid account lookup result.', 500);
+      }
+
+      const next = new URL(
+        '/client/invitations/accept',
+        baseUrl.origin
+      );
+
+      next.searchParams.set('invitation_id', invitationId);
+
+      const confirmationUrl = new URL(
+        '/auth/confirm',
+        baseUrl.origin
+      );
+
+      confirmationUrl.searchParams.set(
+        'next',
+        next.pathname + next.search
+      );
+
+      const { error: otpError } =
+        await admin.auth.signInWithOtp({
+          email,
+          options: {
+            shouldCreateUser: false,
+            emailRedirectTo: confirmationUrl.toString(),
+          },
+        });
+
+      if (otpError) {
+        console.error(
+          'Existing account magic-link request failed:',
+          otpError.code
+        );
+
+        await markForRepair();
+
+        return fail(
+          'Unable to send client authentication email. Administrator review is required before retrying.',
+          500
+        );
+      }
+
+      return NextResponse.json({
+        ok: true,
+        type: 'existing_account',
+        message:
+          'Authentication link sent. The client must sign in and accept the portal invitation.',
+      });
+    }
+
+    // 10. New account: send Supabase invitation.
+    const passwordUrl = new URL(
+      '/auth/update-password',
+      baseUrl.origin
+    );
 
     const {
       data: invitation,
       error: inviteError,
     } = await admin.auth.admin.inviteUserByEmail(
-      reservation.email,
-      { redirectTo }
+      email,
+      {
+        redirectTo: passwordUrl.toString(),
+      }
     );
 
     if (inviteError || !invitation.user) {
       console.error(
-        'Invitation request failed:',
+        'New account invitation failed:',
         inviteError?.code
       );
 
       await markForRepair();
 
       return fail(
-        'Invitation could not be completed. Administrator review is required before retrying.',
+        'Client invitation could not be completed. Administrator review is required.',
         500
       );
     }
 
+    // 11. Record the newly invited account.
     const { error: recordError } = await admin.rpc(
       'portal_record_invited_account',
       {
@@ -221,11 +305,12 @@ export async function POST(req: Request) {
       await markForRepair();
 
       return fail(
-        'Invitation requires administrator review before account linking can continue.',
+        'Invitation requires administrator review before linking can continue.',
         500
       );
     }
 
+    // 12. Complete new-account linking.
     const { error: completionError } = await admin.rpc(
       'portal_complete_invitation',
       {
@@ -250,7 +335,9 @@ export async function POST(req: Request) {
 
     return NextResponse.json({
       ok: true,
-      message: 'Client invitation requested and account linked successfully.',
+      type: 'new_account',
+      message:
+        'Client invitation sent and account linked successfully.',
     });
   } catch {
     console.error('Unexpected invitation workflow failure.');
