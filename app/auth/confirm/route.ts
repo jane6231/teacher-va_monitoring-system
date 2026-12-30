@@ -12,15 +12,14 @@ const allowedTypes: EmailOtpType[] = [
   'email',
 ];
 
-const invitationPath =
-  /^\/client\/invitations\/accept\?invitation_id=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function GET(request: NextRequest) {
-  const searchParams = request.nextUrl.searchParams;
+  const { searchParams } = new URL(request.url);
 
   const tokenHash = searchParams.get('token_hash');
   const rawType = searchParams.get('type');
-  const requestedNext = searchParams.get('next');
 
   const errorUrl = request.nextUrl.clone();
   errorUrl.pathname = '/auth/error';
@@ -43,15 +42,34 @@ export async function GET(request: NextRequest) {
     next = '/auth/update-password';
   }
 
+  // Allow only a verified invitation acceptance destination.
   if (type === 'magiclink') {
-    if (
-      !requestedNext ||
-      !invitationPath.test(requestedNext)
-    ) {
-      return NextResponse.redirect(errorUrl);
-    }
+    const requestedNext = searchParams.get('next');
 
-    next = requestedNext;
+    if (requestedNext) {
+      try {
+        const candidate = new URL(
+          requestedNext,
+          request.nextUrl.origin
+        );
+
+        const invitationId =
+          candidate.searchParams.get('invitation_id');
+
+        if (
+          candidate.origin === request.nextUrl.origin &&
+          candidate.pathname === '/client/invitations/accept' &&
+          invitationId &&
+          UUID_REGEX.test(invitationId)
+        ) {
+          next =
+            '/client/invitations/accept?invitation_id=' +
+            encodeURIComponent(invitationId);
+        }
+      } catch {
+        // Fall back to the normal dashboard.
+      }
+    }
   }
 
   try {
@@ -63,26 +81,15 @@ export async function GET(request: NextRequest) {
     });
 
     if (error) {
-      console.error(
-        'Authentication confirmation failed:',
-        error.code
-      );
-
       return NextResponse.redirect(errorUrl);
     }
 
     const redirectTo = request.nextUrl.clone();
 
     redirectTo.pathname = next.split('?')[0];
-
-    const queryString = next.includes('?')
-      ? next.split('?')[1]
+    redirectTo.search = next.includes('?')
+      ? '?' + next.split('?')[1]
       : '';
-
-    redirectTo.search = queryString
-      ? `?${queryString}`
-      : '';
-
     redirectTo.hash = '';
 
     return NextResponse.redirect(redirectTo);
