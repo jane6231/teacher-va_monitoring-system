@@ -2244,7 +2244,7 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
             </div>
           </div>
 
-          <nav className="space-y-2">
+          <nav className="space-y-2"><a className="block p-3 rounded border border-white/20" href="/va/messages">Messages & Client Portal</a>
             {[
               { id: 'overview', label: 'OVERVIEW', icon: '🏠', items: [{ id: 'dashboard', label: '📊 My Dashboard' }] },
               { id: 'work', label: 'WORK MANAGEMENT', icon: '🗂️', items: [
