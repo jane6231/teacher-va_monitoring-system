@@ -42,7 +42,7 @@ export default function Workspace({uid,owner}:{uid:string;owner:boolean}){
   const rate=Number(clientForm.hourly_rate);
   const currency=clientForm.currency_code.trim().toUpperCase();
   if(!name){X('Client name is required.');return;}
-  if(email&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email){X('Enter a valid email address.');return;}
+  if(email&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){X('Enter a valid email address.');return;}
   if(!Number.isFinite(rate)||rate<0){X('Hourly rate must be zero or greater.');return;}
   if(!/^[A-Z]{3}$/.test(currency)){X('Currency must be a three-letter code, such as PHP, THB, or USD.');return;}
   setSavingClient(true);X('');
