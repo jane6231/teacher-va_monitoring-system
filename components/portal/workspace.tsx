@@ -13,7 +13,7 @@ export default function Workspace({uid,owner}:{uid:string;owner:boolean}){
  const [clientEditor, setClientEditor] = useState<Client|null>(null);
  const [clientForm, setClientForm] = useState({client_name:'',email:'',phone:'',company:'',status:'active' as 'active'|'inactive',hourly_rate:'0',currency_code:'PHP',notes:''});
  const [savingClient,setSavingClient]=useState(false);
- async function accounts(){const a=await s.from('portal_accounts').select('client_id');if(a.error){X(a.error.message);return;}const ids=(a.data||[]).map(x=>x.client_id);L(ids);if(owner){const c=await s.from('va_clients').select('id,client_name,email').eq('user_id',uid).order('client_name');if(c.error)X(c.error.message);C(c.data||[]);const i=await s.from('va_invoices').select('id,invoice_number,amount,status,due_date,project_id').eq('user_id',uid).order('issue_date',{ascending:false});if(i.error)X(i.error.message);A(i.data||[]);}else C(ids.map(id=>({id,client_name:'Your VA',email:null})));S(old=>old||ids[0]||'');}
+ async function accounts(){const a=await s.from('portal_accounts').select('client_id');if(a.error){X(a.error.message);return;}const ids=(a.data||[]).map(x=>x.client_id);L(ids);if(owner){const c=await s.from('va_clients').select('id,client_name,email,phone,company,status,hourly_rate,currency_code,notes').eq('user_id',uid).order('client_name');if(c.error)X(c.error.message);C(c.data||[]);const i=await s.from('va_invoices').select('id,invoice_number,amount,status,due_date,project_id').eq('user_id',uid).order('issue_date',{ascending:false});if(i.error)X(i.error.message);A(i.data||[]);}else C(ids.map(id=>({id,client_name:'Your VA',email:null})));S(old=>old||ids[0]||'');}
  useEffect(()=>{void accounts();},[s,uid,owner]);
  useEffect(()=>{let live=true;async function count(){const entries=await Promise.all(linked.map(async id=>{const r=await s.from('portal_reads').select('read_at').eq('client_id',id).eq('reader_id',uid).maybeSingle();const m=await s.from('portal_messages').select('id',{count:'exact',head:true}).eq('client_id',id).neq('sender_id',uid).eq('deleted',false).gt('created_at',r.data?.read_at||'1970-01-01');return [id,m.count||0] as const;}));if(live)Y(Object.fromEntries(entries));}void count();const t=setInterval(count,30000);return()=>{live=false;clearInterval(t);};},[linked,s,uid,messages]);
  useEffect(()=>{M([]);R([]);P([]);I([]);Q([]);B(null);E(null);D('');F(null);O(false);T(false);H('');J('');K('');W('');Z(null);N(50);if(input.current)input.current.value='';},[cid]);
@@ -42,7 +42,7 @@ export default function Workspace({uid,owner}:{uid:string;owner:boolean}){
   const rate=Number(clientForm.hourly_rate);
   const currency=clientForm.currency_code.trim().toUpperCase();
   if(!name){X('Client name is required.');return;}
-  if(email&&!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)){X('Enter a valid email address.');return;}
+  if(email&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email){X('Enter a valid email address.');return;}
   if(!Number.isFinite(rate)||rate<0){X('Hourly rate must be zero or greater.');return;}
   if(!/^[A-Z]{3}$/.test(currency)){X('Currency must be a three-letter code, such as PHP, THB, or USD.');return;}
   setSavingClient(true);X('');
