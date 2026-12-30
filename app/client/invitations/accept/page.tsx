@@ -2,33 +2,43 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useRouter, useSearchParams } from 'next/navigation';
+import { useRouter } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 
 export default function AcceptInvitationPage() {
   const router = useRouter();
-  const searchParams = useSearchParams();
 
-  const invitationId = searchParams.get('invitation_id');
-
+  const [invitationId, setInvitationId] = useState('');
   const [loading, setLoading] = useState(true);
   const [accepting, setAccepting] = useState(false);
   const [userEmail, setUserEmail] = useState('');
   const [error, setError] = useState('');
   const [success, setSuccess] = useState(false);
 
+  // Read invitation ID without useSearchParams.
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const id = params.get('invitation_id');
+
+    const uuidRegex =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    if (!id || !uuidRegex.test(id)) {
+      setError('Invitation link is invalid.');
+      setLoading(false);
+      return;
+    }
+
+    setInvitationId(id);
+  }, []);
+
+  // Verify authenticated account.
+  useEffect(() => {
+    if (!invitationId) return;
+
     let active = true;
 
     async function verifyUser() {
-      if (!invitationId) {
-        if (active) {
-          setError('Invitation link is invalid.');
-          setLoading(false);
-        }
-        return;
-      }
-
       const supabase = createClient();
 
       const {
@@ -165,18 +175,7 @@ export default function AcceptInvitationPage() {
             </p>
           </div>
         )}
-
-        {!loading && error && (
-          <button
-            type="button"
-            onClick={() => router.replace('/login')}
-            className="mt-5 w-full rounded-lg border border-gray-300 px-4 py-3 font-medium text-gray-700 hover:bg-gray-50"
-          >
-            Go to Login
-          </button>
-        )}
       </section>
     </main>
   );
 }
-
