@@ -174,7 +174,10 @@ const handleThisMonth = () => {
 };
 
 const handleThisYear = () => {
-  setCalendarDate(new Date(new Date().getFullYear(), 0, 1));
+  const year = new Date().getFullYear();
+  setCalendarDate(new Date(year, 0, 1));
+  setCurrentCalendarYear(year);
+  setChartReferenceDate(new Date(year, 0, 1));
   setActivePeriod('year');
 };
 
@@ -330,8 +333,16 @@ useEffect(() => {
 // Set the chart's reference date after mount to avoid a prerender-time Date mismatch.
 const [chartReferenceDate, setChartReferenceDate] = useState<Date | null>(null);
 useEffect(() => {
-  setChartReferenceDate(new Date());
+  const now = new Date();
+  setChartReferenceDate(now);
+  setCurrentCalendarYear(now.getFullYear());
 }, []);
+
+// Keep the dashboard year selector in sync with the chart and annual revenue totals.
+const handleDashboardYearChange = (year: number) => {
+  setCurrentCalendarYear(year);
+  setChartReferenceDate(new Date(year, 0, 1));
+};
 
 
   const [cashTransactions, setCashTransactions] = useState<VACashTransaction[]>([]);
@@ -1123,6 +1134,14 @@ useEffect(() => {
   const interval = window.setInterval(updateElapsed, 1000);
   return () => window.clearInterval(interval);
 }, [activeTimer]);
+
+const dashboardYears = Array.from(new Set([
+  ...Array.from({ length: 11 }, (_, index) => new Date().getFullYear() - index),
+  ...timeEntries.map(entry => Number(entry.started_at?.slice(0, 4))).filter(Number.isFinite),
+  ...birAdjustments.map(item => Number(item.income_date?.slice(0, 4))).filter(Number.isFinite),
+  ...cashTransactions.map(item => Number(item.transaction_date?.slice(0, 4))).filter(Number.isFinite),
+  ...invoices.map(item => Number(item.issue_date?.slice(0, 4))).filter(Number.isFinite),
+])).filter(year => year > 0).sort((a, b) => b - a);
 
 const monthlyRevenueData = chartReferenceDate
   ? Array.from({ length: 12 }, (_, index) => {
@@ -2373,6 +2392,22 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
 
 </div>
 
+                <div className="flex items-center gap-2 text-sm font-medium">
+                  <label htmlFor="dashboard-year" className="text-neutral-600 whitespace-nowrap">Year</label>
+                  <select
+                    id="dashboard-year"
+                    value={currentCalendarYear ?? ''}
+                    onChange={(event) => handleDashboardYearChange(Number(event.target.value))}
+                    disabled={currentCalendarYear === null}
+                    className="rounded-lg border border-neutral-200 bg-white px-3 py-2 text-neutral-800 shadow-xs outline-none focus:ring-2 focus:ring-neutral-300 disabled:opacity-50"
+                    aria-label="Select dashboard year"
+                  >
+                    {dashboardYears.map(year => (
+                      <option key={year} value={year}>{year}</option>
+                    ))}
+                  </select>
+                </div>
+
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
@@ -2385,7 +2420,7 @@ projects.filter(project => project.status !== 'completed').forEach(project => ad
             {/* DASHBOARD MONTHLY INCOME CHART */}
             <div className={`${t.cardBg} p-6 rounded-2xl shadow-xs border ${t.cardBorder} mb-8`}>
               <div className="mb-6">
-                <h2 className="text-lg font-black text-neutral-900">📈 Monthly Income Overview</h2>
+                <h2 className="text-lg font-black text-neutral-900">📈 Monthly Income Overview — {currentCalendarYear ?? ''}</h2>
                 <p className="text-sm text-neutral-500 mt-1">Billable time-tracker earnings, manual reportable income, and invoice payments received</p>
               </div>
               <div className="flex items-end justify-between gap-3 h-56">
