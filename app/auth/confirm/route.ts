@@ -81,6 +81,13 @@ export async function GET(request: NextRequest) {
     });
 
     if (error) {
+      // Diagnostic logging only: never log token_hash, email, or the full URL.
+      console.error('Supabase auth confirmation rejected', {
+        type,
+        code: error.code ?? null,
+        status: error.status ?? null,
+        name: error.name ?? null,
+      });
       return NextResponse.redirect(errorUrl);
     }
 
@@ -93,8 +100,11 @@ export async function GET(request: NextRequest) {
     redirectTo.hash = '';
 
     return NextResponse.redirect(redirectTo);
-  } catch {
-    console.error('Authentication confirmation failed.');
+  } catch (caught) {
+    // Keep sensitive request parameters out of server logs.
+    console.error('Authentication confirmation threw an exception', {
+      name: caught instanceof Error ? caught.name : 'UnknownError',
+    });
 
     return NextResponse.redirect(errorUrl);
   }
